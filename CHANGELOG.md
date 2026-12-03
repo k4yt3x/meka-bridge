@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening the database while another Meka Bridge process upgrades it no longer fails as locked.
+
 ## [0.25.5] - 2026-12-03
 
 ### Changed

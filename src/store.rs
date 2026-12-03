@@ -927,10 +927,10 @@ impl Store {
 
                 let version: u32 =
                     connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-                let mut applied = version as usize;
+                let applied = version as usize;
                 if applied > MIGRATIONS.len() {
                     // Written by a newer build. Running against a schema this code does not know is
-                    // worse than refusing: the loop below simply does not execute, so it would open
+                    // worse than refusing: the upgrade below has nothing to apply, so it would open
                     // silently and query tables whose shape has moved underneath it.
                     return Err(rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
@@ -942,34 +942,31 @@ impl Store {
                         )),
                     ));
                 }
-                while applied < MIGRATIONS.len() {
-                    let statement = MIGRATIONS.get(applied).copied().unwrap_or_default();
-                    // The statements and the version bump go together or not at all.
-                    // `execute_batch` is not transactional on its own, and
-                    // neither was the `pragma_update` after it, so a crash in
-                    // either place left a schema that was half applied and a version
-                    // saying it had not been. Every later start then failed on the work already
-                    // done -- `duplicate column name` -- and the bridge never ran again without
-                    // somebody editing the database by hand. SQLite's DDL is transactional, so this
-                    // costs nothing.
+                if applied < MIGRATIONS.len() {
+                    // The whole upgrade is one transaction, so its statements and the version stamp
+                    // land together or not at all: `execute_batch` is not transactional on its own,
+                    // and a schema half applied under a version saying it was not fails every later
+                    // start on `duplicate column name`. One for the whole upgrade rather than one
+                    // per step, because another process opening the database meanwhile waits on
+                    // this lock with only `busy_timeout` to spend, and a lock let go and taken
+                    // again between steps is one it almost never wins: it would wait out every
+                    // step's commit and, on a slow disk, give up.
                     let transaction = connection
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    // Re-read inside the lock. The version was last read before this loop, so two
-                    // processes opening the database at the same moment after an upgrade both saw
-                    // the old one; the transaction serialises them but the loser still ran a batch
-                    // the winner had already committed, and failed on `duplicate column name` --
-                    // the very error this transaction exists to prevent. systemd starting the
-                    // daemon while an operator runs `doctor` is enough to reach it.
+                    // Re-read inside the lock: a process that opened the database at the same
+                    // moment read the same old version above, and may have upgraded it while this
+                    // one waited. systemd starting the daemon while an operator runs `doctor` is
+                    // enough.
                     let current: u32 =
                         transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-                    if current as usize > applied {
-                        applied = current as usize;
-                        continue;
+                    let pending = MIGRATIONS.get(current as usize..).unwrap_or_default();
+                    for statement in pending {
+                        transaction.execute_batch(statement)?;
                     }
-                    transaction.execute_batch(statement)?;
-                    transaction.pragma_update(None, "user_version", (applied + 1) as i64)?;
+                    if !pending.is_empty() {
+                        transaction.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+                    }
                     transaction.commit()?;
-                    applied += 1;
                 }
                 Ok(())
             })
