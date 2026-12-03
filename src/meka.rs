@@ -327,6 +327,13 @@ impl MekaError {
         matches!(self, Self::Problem(problem) if problem.kind() == ProblemKind::SessionLocked)
     }
 
+    /// Whether waiting can clear the failure: a retry may succeed, or another Meka process holds
+    /// the session and lets it go in time. Anything else needs somebody to act, which is the
+    /// difference between trying a request again quietly and telling the owner.
+    pub fn waits_out(&self) -> bool {
+        self.is_retryable() || self.is_session_locked()
+    }
+
     /// Whether the path names no route at all, as against a resource the route does not have.
     ///
     /// Meka's router has no fallback, so a path it does not serve gets the framework's bare 404,

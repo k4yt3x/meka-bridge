@@ -50,6 +50,9 @@ pub enum FeedEvent {
     /// Meka says the session the feed was opened on no longer exists. Named, because a post may
     /// have hit the same 404 first and bound a replacement already.
     SessionGone { session: Uuid },
+    /// Meka refused to open the feed in a way no wait clears: a session it cannot load, a token it
+    /// does not accept. The reader goes on trying, since somebody may fix it.
+    Refused { session: Uuid, reason: String },
 }
 
 /// Longest wait between attempts to reopen the feed.
@@ -144,6 +147,20 @@ pub async fn feed_reader(
                 tracing::warn!(
                     "could not open the session feed ({error}); trying again in {wait:?}"
                 );
+                // Said as well as retried, because nothing else says it: from Meka 0.97 an inbox
+                // post does not load the session, so a session Meka cannot load accepts every
+                // message and runs none.
+                if !error.waits_out()
+                    && sender
+                        .send(FeedEvent::Refused {
+                            session: session_id,
+                            reason: error.to_string(),
+                        })
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
                 tokio::select! {
                     () = shutdown.cancelled() => return,
                     () = tokio::time::sleep(wait) => {}

@@ -872,7 +872,7 @@ pub struct SessionContext {
     /// fallback and when they come back.
     pub serving: ServingProfile,
     /// Whether the owner was told Meka is retrying a failing turn and has not heard it recover,
-    /// so the first delivery after an outage can say it is over.
+    /// so the first turn on this bridge's messages to finish after an outage can say it is over.
     pub outage_reported: std::sync::atomic::AtomicBool,
     /// The session the feed follows. Published once bound, and again on a rebind, so the reader
     /// opens the right feed.
@@ -921,6 +921,8 @@ pub async fn session_loop(
         ),
     }
     let mut turns: HashMap<String, TurnTally> = HashMap::new();
+    // The turn whose end was handled last, so an end Meka hands again is told from a new one.
+    let mut ended: Option<String> = None;
     // Nothing is due at startup: `recover` has just run, and the feed opening reconciles everything
     // handed over before it.
     let mut swept = tokio::time::Instant::now();
@@ -957,6 +959,7 @@ pub async fn session_loop(
                             &mut session_id,
                             &mut turns,
                             &mut typist,
+                            &mut ended,
                             event,
                             &shutdown,
                         )
@@ -1287,9 +1290,7 @@ async fn post(
             // only if a replacement was actually bound.
             rebind(context, session_id, shutdown).await
         }
-        Err(error) if error.is_retryable() || error.is_session_locked() => {
-            defer(context, hand_over, &error, now).await
-        }
+        Err(error) if error.waits_out() => defer(context, hand_over, &error, now).await,
         Err(error) => {
             // A failure needing an operator will not stop happening on its own, so spending the
             // hour on it only delays the notice that says so.
@@ -1527,6 +1528,55 @@ async fn deliver(context: &SessionContext, hand_over: &HandOver) -> bool {
     }
 }
 
+/// Undo the delivery `turn` made of `hand_over`, when Meka names that turn putting the item back.
+///
+/// From Meka 0.97 a turn stopped or failing before anything from the model reached the
+/// conversation takes its prompt back out of it, items it had delivered included, and says what
+/// became of each with `inbox.withdrawn`, `inbox.deferred` or `inbox.failed` ahead of its end,
+/// naming the turn. Reopened, the hand-over meets that event as one never read, and the turn no
+/// longer counts its messages as read, so its end does not report them half done.
+///
+/// Only a delivery the named turn made is undone. A deferral replayed after a reconnect can name a
+/// hand-over the reconnect has closed since, from a turn that never read it, and reopening that
+/// one would report an outage that is over.
+async fn take_back(
+    context: &SessionContext,
+    turns: &mut HashMap<String, TurnTally>,
+    turn: Option<&str>,
+    hand_over: &mut HandOver,
+) {
+    let Some(tally) = turn.and_then(|turn| turns.get_mut(turn)) else {
+        return;
+    };
+    let read = tally.read.len();
+    tally
+        .read
+        .retain(|seq| !hand_over.rows.iter().any(|row| row.seq == *seq));
+    if tally.read.len() == read {
+        return;
+    }
+    match context.store.reopen(hand_over.id).await {
+        Ok(true) => {
+            tracing::info!(
+                hand_over = hand_over.id,
+                messages = hand_over.rows.len(),
+                "a turn took back messages it had read, so they do not count as read"
+            );
+            for row in &mut hand_over.rows {
+                if row.state == QueueState::Done {
+                    row.state = QueueState::Posted;
+                }
+            }
+        }
+        Ok(false) => {}
+        Err(error) => tracing::error!(
+            hand_over = hand_over.id,
+            "failed to reopen messages Meka took back: {}",
+            error
+        ),
+    }
+}
+
 /// Offer a hand-over's messages again, for a hand-over that came apart with nobody answered.
 ///
 /// `delay` holds them back before the next claim. Right for an item Meka took back, where whatever
@@ -1719,51 +1769,58 @@ async fn ask_about(context: &SessionContext, session_id: Uuid, hand_over: &HandO
         .post_inbox(session_id, body, &hand_over.key)
         .await
     {
-        Ok(receipt) if !receipt.replayed => {
-            // Meka has no record of the key, so the post just made is the hand-over now.
-            //
-            // Two things reach here in practice. `[meka].token` was rotated, since Meka scopes a
-            // key to the token that used it. Or Meka's `[session].turn_retention` swept the item,
-            // which it does once an item has been delivered or withdrawn for longer than that
-            // window, taking the key with it, so a bridge that missed the outcome for that long
-            // asks under a key Meka has forgotten. A Meka whose store was replaced has no session
-            // either and answers 404, which rebinds rather than arriving here.
-            //
-            // Either way the agent may read these messages twice, and that is taken rather than
-            // prevented. After a rotation the item made under the old token is still Meka's to
-            // deliver, and withdrawing the copy just made would leave the old one's fate unknowable
-            // and its messages owed back, which trades one kind of repetition for another. A swept
-            // item was delivered unless it was withdrawn, and nothing left on Meka's side says
-            // which, so keeping the copy is the one way the messages are not lost.
-            tracing::warn!(
-                hand_over = hand_over.id,
-                item = %receipt.item_id,
-                "Meka had no record of messages it had accepted; they are handed over afresh"
-            );
-            if let Err(error) = context
-                .store
-                .posted(
-                    hand_over.id,
-                    session_id,
-                    &receipt.item_id,
-                    Utc::now(),
-                    receipt.retry_until(),
-                )
-                .await
-            {
-                tracing::error!(
-                    hand_over = hand_over.id,
-                    "failed to record a hand-over: {}",
-                    error
-                );
-            }
-        }
+        Ok(receipt) if !receipt.replayed => adopt(context, session_id, hand_over, &receipt).await,
         Ok(receipt) => settle_replayed(context, hand_over, &receipt).await,
         Err(error) => tracing::warn!(
             hand_over = hand_over.id,
             "could not ask Meka about messages ({}); they are asked about again later",
             error
         ),
+    }
+}
+
+/// Take the item a post under `hand_over`'s key just made for the hand-over, since Meka had no
+/// record of the key.
+async fn adopt(
+    context: &SessionContext,
+    session_id: Uuid,
+    hand_over: &HandOver,
+    receipt: &InboxReceipt,
+) {
+    // Two things reach here in practice. `[meka].token` was rotated, since Meka scopes a key to the
+    // token that used it. Or Meka's `[session].turn_retention` swept the item, which it does once
+    // an item has been delivered or withdrawn for longer than that window, taking the key with it,
+    // so a bridge that missed the outcome for that long asks under a key Meka has forgotten. A Meka
+    // whose store was replaced has no session either and answers 404, which rebinds rather than
+    // arriving here.
+    //
+    // Either way the agent may read these messages twice, and that is taken rather than prevented.
+    // After a rotation the item made under the old token is still Meka's to deliver, and
+    // withdrawing the copy just made would leave the old one's fate unknowable and its messages
+    // owed back, which trades one kind of repetition for another. A swept item was delivered
+    // unless it was withdrawn, and nothing left on Meka's side says which, so keeping the copy is
+    // the one way the messages are not lost.
+    tracing::warn!(
+        hand_over = hand_over.id,
+        item = %receipt.item_id,
+        "Meka had no record of messages it had accepted; they are handed over afresh"
+    );
+    if let Err(error) = context
+        .store
+        .posted(
+            hand_over.id,
+            session_id,
+            &receipt.item_id,
+            Utc::now(),
+            receipt.retry_until(),
+        )
+        .await
+    {
+        tracing::error!(
+            hand_over = hand_over.id,
+            "failed to record a hand-over: {}",
+            error
+        );
     }
 }
 
@@ -1811,6 +1868,7 @@ async fn handle_feed(
     session_id: &mut Uuid,
     turns: &mut HashMap<String, TurnTally>,
     typist: &mut TurnTypist,
+    ended: &mut Option<String>,
     event: FeedEvent,
     shutdown: &CancellationToken,
 ) -> bool {
@@ -1847,6 +1905,13 @@ async fn handle_feed(
             }
             true
         }
+        FeedEvent::Refused { session, reason } => {
+            if session != *session_id {
+                return superseded(session, *session_id);
+            }
+            feed_refused(context, &reason).await;
+            false
+        }
         FeedEvent::Item {
             session,
             item: StreamItem { id, turn_id, event },
@@ -1869,6 +1934,7 @@ async fn handle_feed(
                 *session_id,
                 turns,
                 typist,
+                ended,
                 turn_id.as_deref(),
                 &event,
             )
@@ -1902,8 +1968,16 @@ async fn handle_feed(
 /// How a turn ended, off its terminal event.
 enum Ending {
     Finished(String),
-    Failed(ProblemDetail),
-    Cancelled(String),
+    /// What the turn failed on, and whether it took its message back out of the conversation.
+    Failed {
+        problem: ProblemDetail,
+        message_withdrawn: bool,
+    },
+    /// Why the turn was stopped, and whether it took its message back out of the conversation.
+    Cancelled {
+        reason: String,
+        message_withdrawn: bool,
+    },
 }
 
 /// Act on one feed event. Returns whether the queue may have changed.
@@ -1912,9 +1986,24 @@ async fn apply(
     session_id: Uuid,
     turns: &mut HashMap<String, TurnTally>,
     typist: &mut TurnTypist,
+    ended: &mut Option<String>,
     turn: Option<&str>,
     event: &TurnEvent,
 ) -> bool {
+    // Meka hands the last turn's end to a reader that reconnects after a restart whether or not
+    // the reader had it, and this one had it when it is the turn that ended last.
+    if event.is_terminal()
+        && let Some(turn) = turn
+    {
+        if ended.as_deref() == Some(turn) {
+            tracing::debug!(
+                turn,
+                "Meka handed the end of a turn already accounted for again"
+            );
+            return false;
+        }
+        *ended = Some(turn.to_string());
+    }
     match event {
         TurnEvent::Started {
             source, resumed, ..
@@ -1997,12 +2086,10 @@ async fn apply(
             false
         }
         TurnEvent::InboxDelivered { item_ids } => {
-            let mut ours = false;
             for item_id in item_ids {
                 let Some(hand_over) = hand_over_for(context, item_id).await else {
                     continue;
                 };
-                ours = true;
                 deliver(context, &hand_over).await;
                 let Some(turn) = turn else {
                     continue;
@@ -2022,20 +2109,6 @@ async fn apply(
                 }
                 typist.expect(turn, conversations_of(&hand_over.rows));
             }
-            // Only this bridge's own items say its turns get through. A schedule's fire is an inbox
-            // item too, and one read while this bridge's messages wait out a retry says nothing
-            // about them.
-            if ours && context.outage_reported.swap(false, Ordering::SeqCst) {
-                tracing::info!("turns on this bridge's messages get through again");
-                if let Some(owner) = owner_of(context) {
-                    notify(
-                        context,
-                        &owner,
-                        "Meka Bridge: Meka's turns on this bridge's messages get through again.",
-                    )
-                    .await;
-                }
-            }
             false
         }
         TurnEvent::InboxFailed {
@@ -2043,7 +2116,8 @@ async fn apply(
             reason,
             error,
         } => {
-            if let Some(hand_over) = hand_over_for(context, item_id).await {
+            if let Some(mut hand_over) = hand_over_for(context, item_id).await {
+                take_back(context, turns, turn, &mut hand_over).await;
                 let problem = error
                     .clone()
                     .map(serde_json::from_value::<ProblemDetail>)
@@ -2063,12 +2137,20 @@ async fn apply(
             not_before,
             error,
         } => {
+            let mut hand_overs = Vec::with_capacity(item_ids.len());
+            for item_id in item_ids {
+                if let Some(mut hand_over) = hand_over_for(context, item_id).await {
+                    take_back(context, turns, turn, &mut hand_over).await;
+                    hand_overs.push(hand_over);
+                }
+            }
             let problem: ProblemDetail = serde_json::from_value(error.clone()).unwrap_or_default();
-            deferred(context, item_ids, not_before.as_deref(), &problem).await;
+            deferred(context, hand_overs, not_before.as_deref(), &problem).await;
             false
         }
         TurnEvent::InboxWithdrawn { item_id } => {
-            if let Some(hand_over) = hand_over_for(context, item_id).await {
+            if let Some(mut hand_over) = hand_over_for(context, item_id).await {
+                take_back(context, turns, turn, &mut hand_over).await;
                 offer_again(
                     context,
                     hand_over.id,
@@ -2091,6 +2173,7 @@ async fn apply(
             let tally = turns.remove(turn);
             finish(
                 context,
+                session_id,
                 turn,
                 tally,
                 typist,
@@ -2098,26 +2181,41 @@ async fn apply(
             )
             .await
         }
-        TurnEvent::Failed { error, profile } => {
+        TurnEvent::Failed {
+            error,
+            profile,
+            message_withdrawn,
+        } => {
             let Some(turn) = turn else {
                 return false;
             };
             note_serving(context, turn, profile.as_deref(), false).await;
             let tally = turns.remove(turn);
             let problem: ProblemDetail = serde_json::from_value(error.clone()).unwrap_or_default();
-            finish(context, turn, tally, typist, Ending::Failed(problem)).await
+            finish(context, session_id, turn, tally, typist, Ending::Failed {
+                problem,
+                message_withdrawn: *message_withdrawn,
+            })
+            .await
         }
-        TurnEvent::Cancelled { reason } => {
+        TurnEvent::Cancelled {
+            reason,
+            message_withdrawn,
+        } => {
             let Some(turn) = turn else {
                 return false;
             };
             let tally = turns.remove(turn);
             finish(
                 context,
+                session_id,
                 turn,
                 tally,
                 typist,
-                Ending::Cancelled(reason.clone()),
+                Ending::Cancelled {
+                    reason: reason.clone(),
+                    message_withdrawn: *message_withdrawn,
+                },
             )
             .await
         }
@@ -2236,13 +2334,14 @@ fn log_failed_compaction(trigger: &str, error: &str, interrupted: bool) {
 /// Close out a turn that ended. Returns whether the queue may have changed.
 async fn finish(
     context: &SessionContext,
+    session_id: Uuid,
     turn: &str,
     tally: Option<TurnTally>,
     typist: &mut TurnTypist,
     ending: Ending,
 ) -> bool {
     typist.close(turn);
-    let tally = tally.unwrap_or_default();
+    let mut tally = tally.unwrap_or_default();
     match ending {
         Ending::Finished(stop_reason) => {
             tracing::info!(
@@ -2259,6 +2358,20 @@ async fn finish(
             }
             if let Err(error) = context.store.mark_turn_completed(Utc::now()).await {
                 tracing::error!("failed to record the turn timestamp: {}", error);
+            }
+            // Said on a finished turn rather than on a delivery, which from Meka 0.97 the turn
+            // that made it can take back. Only this bridge's own messages count: a schedule's fire
+            // read while they wait out a retry says nothing about them.
+            if context.outage_reported.swap(false, Ordering::SeqCst) {
+                tracing::info!("turns on this bridge's messages get through again");
+                if let Some(owner) = owner_of(context) {
+                    notify(
+                        context,
+                        &owner,
+                        "Meka Bridge: Meka's turns on this bridge's messages get through again.",
+                    )
+                    .await;
+                }
             }
             // A turn whose model came back empty and called nothing did no work at all: no message
             // was sent, no tool ran. Offering the messages again is therefore free of side effects,
@@ -2303,7 +2416,10 @@ async fn finish(
             }
             false
         }
-        Ending::Failed(problem) => {
+        Ending::Failed {
+            problem,
+            message_withdrawn,
+        } => {
             let error = MekaError::Problem(problem);
             // Worth saying differently because these two are the failures here that are not about
             // the message that hit them. One permanent session carries every conversation, so a
@@ -2334,10 +2450,14 @@ async fn finish(
                     error
                 );
             }
+            let reclaimed = message_withdrawn && reclaim(context, session_id, &mut tally).await;
             after_reading(context, &tally, &error.to_string()).await;
-            false
+            reclaimed
         }
-        Ending::Cancelled(reason) => {
+        Ending::Cancelled {
+            reason,
+            message_withdrawn,
+        } => {
             tracing::warn!(
                 turn,
                 sends = tally.sends,
@@ -2345,15 +2465,95 @@ async fn finish(
                 reason = %reason,
                 "turn cancelled"
             );
+            let reclaimed = message_withdrawn && reclaim(context, session_id, &mut tally).await;
             after_reading(
                 context,
                 &tally,
                 &format!("the turn was cancelled: {reason}"),
             )
             .await;
-            false
+            reclaimed
         }
     }
+}
+
+/// Settle what a turn read, now that its end says it took its message back out of the
+/// conversation, which takes with it everything the turn read.
+///
+/// Meka 0.97 puts back each item such a turn had delivered and says what became of it ahead of the
+/// turn's end, which [`take_back`] has acted on by now. Left here is what it put back without a
+/// word, as a shutdown leaves an item for whoever serves the session next, and what a Meka before
+/// 0.97 left read and never runs again. Meka's own record tells the two apart: an item it still
+/// has, or took back, is settled as one never read, and one it reports read stays read, for
+/// [`after_reading`] to report as it always has.
+///
+/// Returns whether any was settled, which may have changed the queue.
+async fn reclaim(context: &SessionContext, session_id: Uuid, tally: &mut TurnTally) -> bool {
+    let hand_overs: BTreeSet<i64> = read_by(context, tally)
+        .await
+        .iter()
+        .filter_map(|row| row.hand_over)
+        .collect();
+    let mut settled = false;
+    for id in hand_overs {
+        let hand_over = match context.store.hand_over(id).await {
+            Ok(Some(hand_over)) => hand_over,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::error!(hand_over = id, "could not read a hand-over: {}", error);
+                continue;
+            }
+        };
+        let Some(body) = hand_over
+            .body
+            .as_deref()
+            .filter(|_| hand_over.session_id == session_id)
+        else {
+            continue;
+        };
+        let receipt = match context
+            .meka
+            .post_inbox(session_id, body, &hand_over.key)
+            .await
+        {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                tracing::warn!(
+                    hand_over = id,
+                    "could not ask Meka about messages a turn took back ({}); they count as read",
+                    error
+                );
+                continue;
+            }
+        };
+        if receipt.replayed && matches!(receipt.state, InboxState::Delivered | InboxState::Other(_))
+        {
+            continue;
+        }
+        if let Err(error) = context.store.reopen(id).await {
+            tracing::error!(
+                hand_over = id,
+                "failed to reopen messages a turn took back: {}",
+                error
+            );
+            continue;
+        }
+        tally
+            .read
+            .retain(|seq| !hand_over.rows.iter().any(|row| row.seq == *seq));
+        tracing::info!(
+            hand_over = id,
+            state = %receipt.state,
+            "a turn took back messages it had read, so they do not count as read"
+        );
+        if receipt.replayed {
+            settle_replayed(context, &hand_over, &receipt).await;
+        } else {
+            adopt(context, session_id, &hand_over, &receipt).await;
+        }
+        settled = true;
+    }
+    settled
 }
 
 /// A turn ended badly after the model had read this bridge's messages.
@@ -2746,16 +2946,13 @@ fn clock(at: DateTime<Utc>) -> String {
 /// needs no apology.
 async fn deferred(
     context: &SessionContext,
-    item_ids: &[String],
+    hand_overs: Vec<HandOver>,
     not_before: Option<&str>,
     error: &ProblemDetail,
 ) {
-    let mut rows = Vec::with_capacity(item_ids.len());
+    let mut rows = Vec::new();
     let mut deadlines = Vec::new();
-    for item_id in item_ids {
-        let Some(hand_over) = hand_over_for(context, item_id).await else {
-            continue;
-        };
+    for hand_over in hand_overs {
         // Only what Meka still has. A deferral replayed after the bridge restarted can name a
         // hand-over whose fate the reconnect has settled since, and reporting it as still being
         // retried would be telling the owner about an outage that is over.
@@ -2847,6 +3044,36 @@ async fn deferred(
     }
     context.outage_reported.store(true, Ordering::SeqCst);
     notify(context, &owner, &text).await;
+}
+
+/// Tell the owner that Meka refuses to open the session feed, at most once a notice window.
+///
+/// The feed is the one door that says so. From Meka 0.97 an inbox post does not load the
+/// session, so one Meka cannot bring up, its profile gone from Meka's config say, accepts every
+/// message and runs none, and the owner would hear only when Meka gave the first one up, an hour
+/// later by default.
+async fn feed_refused(context: &SessionContext, reason: &str) {
+    let Some(owner) = owner_of(context) else {
+        return;
+    };
+    // A key of its own, so a feed refused for hours does not hold back the notices about the
+    // messages it strands.
+    if context
+        .notices
+        .due(&format!("{}#feed", owner.as_str()))
+        .is_none()
+    {
+        return;
+    }
+    notify(
+        context,
+        &owner,
+        &format!(
+            "Meka Bridge: Meka refuses to open the agent's session feed, so the agent answers \
+             nothing until that is fixed.\n\nError: {reason}"
+        ),
+    )
+    .await;
 }
 
 /// Which profile serves the session's turns, as far as the feed has said, and what the owner was

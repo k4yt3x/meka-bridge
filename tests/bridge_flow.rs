@@ -143,6 +143,20 @@ enum TurnScript {
     FailAfterSending,
     /// The model reads the item and the turn is then cancelled.
     CancelAfterReading,
+    /// The turn is stopped while the model is still thinking, so Meka 0.97 takes its prompt back
+    /// out of the conversation, the item it had delivered included, and withdraws the item.
+    CancelWhileThinking,
+    /// The same turn failing in a way waiting can change: Meka puts the delivered item back to try
+    /// it again.
+    FailWhileThinking,
+    /// The same turn failing in a way no retry changes: Meka gives the delivered item up.
+    GiveUpWhileThinking,
+    /// Meka shuts down while the model is still thinking, leaving the item it took back for
+    /// whoever serves the session next. Nothing on the feed says so beyond the turn's end.
+    ShutdownWhileThinking,
+    /// What a Meka before 0.97 does with a turn that ends while the model thinks: the prompt is
+    /// taken back and the item left read, never to run again.
+    LostAsRead,
     /// The item is taken back before the model reads it, which is what cancelling the turn it
     /// opened does.
     Withdraw,
@@ -326,6 +340,8 @@ struct MekaRecorder {
     feed_gap: Mutex<bool>,
     /// Feed attaches to refuse with a 404, standing in for a session Meka has lost.
     feed_404_first: Mutex<usize>,
+    /// What every feed attach is refused with while set, as a status and a Problem Detail.
+    feed_refusal: Mutex<Option<(u16, String)>>,
     /// Whether the feed is served where Meka served it before 0.89, at `/stream`, leaving `/feed`
     /// a path this Meka has no route for.
     feed_before_0_89: Mutex<bool>,
@@ -950,6 +966,83 @@ async fn run_turn(recorder: Arc<MekaRecorder>) {
                 serde_json::json!({ "reason": "client" }),
             );
         }
+        TurnScript::CancelWhileThinking => {
+            for item in &items {
+                recorder.mark(item, "withdrawn");
+                feed.push(
+                    "inbox.withdrawn",
+                    Some(&turn),
+                    serde_json::json!({ "item_id": item }),
+                );
+            }
+            feed.push(
+                "turn.canceled",
+                Some(&turn),
+                serde_json::json!({ "reason": "client", "message_withdrawn": true }),
+            );
+        }
+        TurnScript::FailWhileThinking => {
+            for item in &items {
+                // Put back for an attempt the test makes itself.
+                recorder.mark(item, "deferred");
+                feed.push(
+                    "inbox.deferred",
+                    Some(&turn),
+                    serde_json::json!({
+                        "item_ids": [item],
+                        "not_before": "2098-12-31T23:10:00Z",
+                        "error": quota_error(),
+                    }),
+                );
+            }
+            feed.push(
+                "turn.failed",
+                Some(&turn),
+                serde_json::json!({ "error": quota_error(), "message_withdrawn": true }),
+            );
+        }
+        TurnScript::GiveUpWhileThinking => {
+            for item in &items {
+                recorder
+                    .given_up
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(item.clone(), as_recorded(&quota_error()));
+                recorder.mark(item, "withdrawn");
+                feed.push(
+                    "inbox.failed",
+                    Some(&turn),
+                    serde_json::json!({
+                        "item_id": item,
+                        "reason": GIVE_UP_REASON,
+                        "error": quota_error(),
+                    }),
+                );
+            }
+            feed.push(
+                "turn.failed",
+                Some(&turn),
+                serde_json::json!({ "error": quota_error(), "message_withdrawn": true }),
+            );
+        }
+        TurnScript::ShutdownWhileThinking => {
+            // Waiting again as Meka reports it, for a turn the test runs itself.
+            for item in &items {
+                recorder.mark(item, "deferred");
+            }
+            feed.push(
+                "turn.canceled",
+                Some(&turn),
+                serde_json::json!({ "reason": "server_shutdown", "message_withdrawn": true }),
+            );
+        }
+        TurnScript::LostAsRead => {
+            feed.push(
+                "turn.failed",
+                Some(&turn),
+                serde_json::json!({ "error": quota_error(), "message_withdrawn": true }),
+            );
+        }
         TurnScript::Compose => {
             let window = *recorder
                 .compose_for
@@ -1105,6 +1198,21 @@ async fn open_feed(
             [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
             r#"{"type":"https://meka.so/errors/session-not-found","title":"Session not found",
                 "status":404,"detail":"gone"}"#,
+        )
+            .into_response();
+    }
+
+    let refusal = recorder
+        .feed_refusal
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((status, problem)) = refusal {
+        return (
+            axum::http::StatusCode::from_u16(status)
+                .unwrap_or(axum::http::StatusCode::UNPROCESSABLE_ENTITY),
+            [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+            problem,
         )
             .into_response();
     }
@@ -2860,6 +2968,306 @@ async fn a_turn_cancelled_after_the_model_read_a_batch_does_not_offer_it_again()
     assert_eq!(stats.failed, 0);
 }
 
+/// What the owner was told, oldest first.
+fn owner_notices(harness: &Harness) -> Vec<String> {
+    harness
+        .channel
+        .sent()
+        .into_iter()
+        .filter(|(conversation, _)| conversation == "mock:99")
+        .map(|(_, text)| text)
+        .collect()
+}
+
+/// The one item the stub accepted.
+fn only_item(harness: &Harness) -> String {
+    harness
+        .recorder
+        .by_key
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .next()
+        .cloned()
+        .expect("one item")
+}
+
+/// Meka reading `item` in a turn of its own that finishes, as its next attempt does.
+fn read_and_finish(harness: &Harness, item: &str, turn: &str) {
+    harness.recorder.mark(item, "delivered");
+    harness.recorder.feed.push(
+        "inbox.delivered",
+        Some(turn),
+        serde_json::json!({ "item_ids": [item] }),
+    );
+    finish(&harness.recorder.feed, turn, "end_turn");
+}
+
+#[tokio::test]
+async fn a_turn_stopped_while_the_model_thinks_offers_its_messages_again() {
+    // Stopped before anything from the model reached the conversation, a turn takes its prompt
+    // back, the item it had delivered included, and Meka withdraws the item. Nothing of the
+    // messages stands, so they are offered again rather than reported half done.
+    let harness =
+        Harness::start_script_with(TurnScript::CancelWhileThinking, Setup::with_owner()).await;
+    harness
+        .sender
+        .send(message("do the thing", "1"))
+        .await
+        .expect("queued");
+
+    harness
+        .wait_for_queue("the offers to run out", |stats| stats.failed == 1)
+        .await;
+    assert_eq!(harness.items().len(), 2, "offered once more");
+    let sent = harness.channel.sent();
+    assert!(
+        sent.iter().all(|(_, text)| {
+            !text.contains("may not have finished") && !text.contains("already read")
+        }),
+        "nothing the model read survived the turn, so nothing is half done: {sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_failing_while_the_model_thinks_leaves_its_messages_with_meka() {
+    // The same turn failing in a way waiting can change: Meka puts the delivered item back and
+    // tries it again. The owner hears that Meka is retrying, and the chat is not apologised to for
+    // a message that may yet get through.
+    let harness =
+        Harness::start_script_with(TurnScript::FailWhileThinking, Setup::with_owner()).await;
+    harness
+        .recorder
+        .set(&harness.recorder.deadline, Some(RETRY_UNTIL.to_string()));
+    harness
+        .sender
+        .send(message("hello", "1"))
+        .await
+        .expect("queued");
+
+    harness
+        .wait_for("the owner to be told", |harness| {
+            !owner_notices(harness).is_empty()
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let sent = harness.channel.sent();
+    assert!(
+        sent.iter()
+            .all(|(conversation, _)| conversation == "mock:99"),
+        "only the owner hears of a turn Meka is still retrying: {sent:?}"
+    );
+    assert!(
+        owner_notices(&harness)[0].contains("will try again"),
+        "{:?}",
+        owner_notices(&harness)
+    );
+    let stats = harness.store.queue_stats().await.expect("stats");
+    assert_eq!((stats.posted, stats.done), (1, 0), "{stats:?}");
+
+    // An attempt that reads the messages and takes them back again has not got through.
+    let item = only_item(&harness);
+    let feed = &harness.recorder.feed;
+    feed.push(
+        "inbox.delivered",
+        Some("t8"),
+        serde_json::json!({ "item_ids": [item.clone()] }),
+    );
+    feed.push(
+        "inbox.deferred",
+        Some("t8"),
+        serde_json::json!({
+            "item_ids": [item.clone()],
+            "not_before": "2098-12-31T23:10:00Z",
+            "error": quota_error(),
+        }),
+    );
+    let failed = feed.next_id.load(Ordering::SeqCst);
+    feed.push(
+        "turn.failed",
+        Some("t8"),
+        serde_json::json!({ "error": quota_error(), "message_withdrawn": true }),
+    );
+    harness
+        .wait_until("the second attempt to be read", async |store| {
+            let Ok(Some(session)) = store.session_id().await else {
+                return false;
+            };
+            store
+                .feed_position(session)
+                .await
+                .is_ok_and(|position| position.is_some_and(|position| position >= failed))
+        })
+        .await;
+    assert_eq!(
+        owner_notices(&harness).len(),
+        1,
+        "a delivery taken back is no recovery: {:?}",
+        owner_notices(&harness)
+    );
+
+    // Meka's next attempt reads the messages, and the turn finishing is what ends the outage.
+    read_and_finish(&harness, &item, "t9");
+    harness
+        .wait_for_queue("the delivery", |stats| stats.done == 1)
+        .await;
+    harness
+        .wait_for("the recovery notice", |harness| {
+            owner_notices(harness).len() >= 2
+        })
+        .await;
+    assert!(
+        owner_notices(&harness)[1].contains("get through again"),
+        "{:?}",
+        owner_notices(&harness)
+    );
+    assert_eq!(harness.items().len(), 1, "Meka kept the item all along");
+}
+
+#[tokio::test]
+async fn a_message_given_up_on_after_its_turn_took_it_back_is_owed_again() {
+    // The same turn failing in a way no retry changes: Meka gives the delivered item up, and the
+    // conversation holds none of its words, so the messages are owed to the agent like any other
+    // message Meka never delivered.
+    let harness =
+        Harness::start_script_with(TurnScript::GiveUpWhileThinking, Setup::with_owner()).await;
+    harness
+        .sender
+        .send(message("hello", "1"))
+        .await
+        .expect("queued");
+
+    harness
+        .wait_for_queue("the item to be given up on", |stats| stats.failed == 1)
+        .await;
+    let summary = harness
+        .store
+        .unseen_summary(Some("mock:1"))
+        .await
+        .expect("summary");
+    assert_eq!(summary.count, 1, "the message is owed to the agent again");
+    harness
+        .wait_for("the owner to be told", |harness| {
+            !owner_notices(harness).is_empty()
+        })
+        .await;
+    let notices = owner_notices(&harness);
+    assert!(
+        notices[0].contains("could not deliver") && !notices[0].contains("already read"),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_meka_shut_down_while_the_model_thought_leaves_its_messages_with_meka() {
+    // A shutdown leaves the item a turn took back for whoever serves the session next, and nothing
+    // on the feed says so beyond the turn's end. Asked, Meka says it still has the item, so the
+    // next process's turn on it is the one that answers, and nobody is told anything broke.
+    let harness =
+        Harness::start_script_with(TurnScript::ShutdownWhileThinking, Setup::with_owner()).await;
+    harness
+        .sender
+        .send(message("hello", "1"))
+        .await
+        .expect("queued");
+
+    harness
+        .wait_for("the bridge to ask Meka", |harness| harness.attempts() >= 2)
+        .await;
+    harness
+        .wait_for_queue("the messages to be Meka's again", |stats| {
+            stats.posted == 1 && stats.done == 0
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        harness.channel.sent().is_empty(),
+        "{:?}",
+        harness.channel.sent()
+    );
+
+    read_and_finish(&harness, &only_item(&harness), "t9");
+    harness
+        .wait_for_queue("the delivery", |stats| stats.done == 1)
+        .await;
+    assert_eq!(harness.items().len(), 1, "Meka kept the item all along");
+}
+
+#[tokio::test]
+async fn messages_an_older_meka_leaves_read_after_taking_its_prompt_back_are_reported_as_before() {
+    // A Meka before 0.97 takes the prompt back and leaves the item read, never to run it again.
+    // Asked, it says the item was read, so the chat hears that the turn broke, as it always has.
+    let harness = Harness::start_script(TurnScript::LostAsRead).await;
+    harness
+        .sender
+        .send(message("hello", "1"))
+        .await
+        .expect("queued");
+
+    harness
+        .wait_for("the chat to be told", |harness| {
+            !harness.channel.sent().is_empty()
+        })
+        .await;
+    let sent = harness.channel.sent();
+    assert!(sent[0].1.contains("may not have finished"), "{sent:?}");
+    assert_eq!(harness.store.queue_stats().await.expect("stats").done, 1);
+}
+
+#[tokio::test]
+async fn the_owner_hears_when_meka_refuses_to_open_the_session_feed() {
+    // An inbox post no longer loads the session, so a session Meka cannot bring up takes every
+    // message and answers none. The feed's refusal is the one place that says so. A session
+    // another process holds is a wait, and says nothing.
+    let harness = Harness::start_with_setup(Setup::with_owner()).await;
+    let attaches = |harness: &Harness| {
+        harness
+            .recorder
+            .attaches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    };
+    harness
+        .wait_for("the feed to open", |harness| attaches(harness) >= 1)
+        .await;
+    harness.recorder.set(
+        &harness.recorder.feed_refusal,
+        Some((409, FailureKind::Locked.response().1.to_string())),
+    );
+    let opened = attaches(&harness);
+    harness.recorder.feed.cut();
+    harness
+        .wait_for("a refused attach", |harness| attaches(harness) > opened)
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        owner_notices(&harness).is_empty(),
+        "a held session is a wait: {:?}",
+        owner_notices(&harness)
+    );
+
+    harness.recorder.set(
+        &harness.recorder.feed_refusal,
+        Some((
+            422,
+            r#"{"type":"https://meka.bot/errors/invalid-body","title":"Invalid request body",
+                "status":422,"detail":"no profile named 'work' (configured: renamed)"}"#
+                .to_string(),
+        )),
+    );
+    harness
+        .wait_for("the owner to be told", |harness| {
+            !owner_notices(harness).is_empty()
+        })
+        .await;
+    let notices = owner_notices(&harness);
+    assert!(
+        notices[0].contains("session feed") && notices[0].contains("no profile named 'work'"),
+        "{notices:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_unrepairable_refusal_is_not_posted_again_at_all() {
     // A conversation that no longer fits the model's window will not fit on the next attempt
@@ -3087,30 +3495,13 @@ async fn a_give_up_after_a_deferral_still_reaches_the_owner() {
         .send(message("hello", "1"))
         .await
         .expect("queued");
-    let owner_notices = |harness: &Harness| -> Vec<String> {
-        harness
-            .channel
-            .sent()
-            .into_iter()
-            .filter(|(conversation, _)| conversation == "mock:99")
-            .map(|(_, text)| text)
-            .collect()
-    };
     harness
         .wait_for("the deferral notice", |harness| {
             !owner_notices(harness).is_empty()
         })
         .await;
 
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
+    let item = only_item(&harness);
     harness.recorder.mark(&item, "withdrawn");
     harness.recorder.feed.push(
         "inbox.failed",
@@ -3136,46 +3527,30 @@ async fn the_owner_told_of_an_outage_hears_when_it_is_over() {
         .send(message("hello", "1"))
         .await
         .expect("queued");
-    let owner_notices = |harness: &Harness| -> Vec<String> {
-        harness
-            .channel
-            .sent()
-            .into_iter()
-            .filter(|(conversation, _)| conversation == "mock:99")
-            .map(|(_, text)| text)
-            .collect()
-    };
     harness
         .wait_for("the deferral notice", |harness| {
             !owner_notices(harness).is_empty()
         })
         .await;
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
-    // A schedule's fire is an inbox item too, and one read while this bridge's message waits out
-    // its retry says nothing about that message.
+    let item = only_item(&harness);
+    // A schedule's fire is an inbox item too, and a turn that reads one while this bridge's
+    // message waits out its retry says nothing about that message.
     let fire = harness.recorder.feed.next_id.load(Ordering::SeqCst);
     harness.recorder.feed.push(
         "inbox.delivered",
         Some("t8"),
         serde_json::json!({ "item_ids": ["a-schedule-s-fire"] }),
     );
+    finish(&harness.recorder.feed, "t8", "end_turn");
     harness
-        .wait_until("the fire's delivery to be read", async |store| {
+        .wait_until("the fire's turn to be read", async |store| {
             let Ok(Some(session)) = store.session_id().await else {
                 return false;
             };
             store
                 .feed_position(session)
                 .await
-                .is_ok_and(|position| position.is_some_and(|position| position >= fire))
+                .is_ok_and(|position| position.is_some_and(|position| position > fire))
         })
         .await;
     assert_eq!(
@@ -3190,6 +3565,7 @@ async fn the_owner_told_of_an_outage_hears_when_it_is_over() {
         Some("t9"),
         serde_json::json!({ "item_ids": [item] }),
     );
+    finish(&harness.recorder.feed, "t9", "end_turn");
     harness
         .wait_for("the recovery notice", |harness| {
             owner_notices(harness).len() >= 2
@@ -3216,15 +3592,7 @@ async fn a_deferral_whose_next_attempt_has_passed_is_not_reported() {
     harness
         .wait_for("the hand-over", |harness| !harness.items().is_empty())
         .await;
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
+    let item = only_item(&harness);
     harness.recorder.feed.push(
         "inbox.deferred",
         None,
@@ -3255,15 +3623,7 @@ async fn a_deferral_for_a_message_already_settled_is_not_reported() {
     harness
         .wait_for("the hand-over", |harness| !harness.items().is_empty())
         .await;
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
+    let item = only_item(&harness);
     harness.recorder.mark(&item, "delivered");
     harness.recorder.feed.push(
         "inbox.delivered",
@@ -3306,15 +3666,7 @@ async fn a_message_meka_gave_up_on_unheard_meets_the_end_it_would_have_met_live(
         .wait_for("the hand-over", |harness| !harness.items().is_empty())
         .await;
 
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
+    let item = only_item(&harness);
     harness.recorder.mark(&item, "withdrawn");
     harness
         .recorder
@@ -3361,15 +3713,6 @@ async fn the_owner_hears_when_turns_move_to_a_fallback_and_when_they_come_back()
     // going to mention it. Told on every turn, though, an hour's outage is a hundred notices; it
     // is one fact, said when it starts and when it ends.
     let harness = Harness::start_script_with(TurnScript::Answer, Setup::with_owner()).await;
-    let owner_notices = |harness: &Harness| -> Vec<String> {
-        harness
-            .channel
-            .sent()
-            .into_iter()
-            .filter(|(conversation, _)| conversation == "mock:99")
-            .map(|(_, text)| text)
-            .collect()
-    };
     *harness
         .recorder
         .feed
@@ -8403,15 +8746,7 @@ async fn a_replay_that_lost_events_makes_the_bridge_ask_about_what_it_has_out() 
         .await;
 
     // The model reads it and the event that said so never reaches the bridge.
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
+    let item = only_item(&harness);
     harness.recorder.mark(&item, "delivered");
     harness.recorder.feed.push(
         "feed.gap",
@@ -9200,15 +9535,7 @@ async fn a_turn_is_told_apart_from_a_batch_settled_a_moment_before_it_reported()
         .await;
 
     // The model reads it while the feed is down, so the event saying so never arrives.
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
+    let item = only_item(&harness);
     harness.recorder.mark(&item, "delivered");
     harness.recorder.feed.cut();
     harness
@@ -9279,15 +9606,7 @@ async fn a_batch_meka_has_held_too_long_is_asked_about_without_a_reconnect() {
         .await;
 
     // Read by the model, with the event lost rather than merely late.
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
+    let item = only_item(&harness);
     harness.recorder.mark(&item, "delivered");
     tokio::time::sleep(Duration::from_millis(400)).await;
 
@@ -9333,15 +9652,7 @@ async fn a_batch_past_the_deadline_meka_gave_for_it_is_asked_about() {
     harness
         .wait_for("the hand-over", |harness| !harness.items().is_empty())
         .await;
-    let item = harness
-        .recorder
-        .by_key
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .next()
-        .cloned()
-        .expect("one item");
+    let item = only_item(&harness);
     harness.recorder.mark(&item, "delivered");
 
     harness

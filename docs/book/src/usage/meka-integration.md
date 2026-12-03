@@ -64,7 +64,7 @@ Three events settle a hand-over, and the bridge acts on each differently:
 
 | Event | What it means | What the bridge does |
 |-------|---------------|----------------------|
-| `inbox.delivered` | The model read it | Every message in it is delivered |
+| `inbox.delivered` | The model read it | Every message in it is delivered, unless the turn that read it takes it back, below |
 | `inbox.failed` | Meka gave up on it: a turn failed in a way no retry changes, or retrying ran past Meka's `[serve] inbox_retry_ceiling`, an hour by default | Its messages are owed to the agent again, with whatever the item stated, and every chat that lost one and the owner are told, the owner with the error Meka gave it up on |
 | `inbox.withdrawn` | It was taken back unread, as cancelling the turn it opened does | Its messages go back into the queue and are handed over afresh, beside whatever else has settled, a bounded number of times |
 
@@ -75,6 +75,17 @@ A message whose fate Meka settled while the bridge was not listening is asked ab
 A turn that fails or is cancelled *after* `inbox.delivered` is another case again, and not a delivery
 failure: the model read the messages, so a second run would repeat whatever it did with them. The
 owner is told, and the chats only where the agent had not got a word in.
+
+Unless the turn took them back. From Meka 0.97 a turn stopped or failing before anything from the
+model reached the conversation takes its prompt back out of it, the items it had delivered
+included, and says what became of each with `inbox.withdrawn`, `inbox.deferred` or `inbox.failed`,
+naming the turn, ahead of the turn's end. The bridge undoes that turn's delivery and acts on the
+event as on one for an item never read: the messages are handed over afresh, left with Meka while
+it retries, or owed to the agent again. A turn that ends saying it took its message back
+(`message_withdrawn`) with no such event, as a Meka shutting down leaves an item for the next
+process to run, has the bridge ask Meka about what it read. An item Meka still has is left with it,
+and one Meka reports read is treated as above, which is what a Meka before 0.97 makes of such a
+turn.
 
 ## The session feed
 
@@ -108,6 +119,11 @@ across turns. Two things follow for an operator:
   opened on. It is how a bridge that restarted mid-turn knows whom that turn is
   answering, which is what the typing indicator is drawn from; nothing is handed over twice on the
   strength of it.
+
+When Meka refuses to open the feed in a way no wait clears, such as a session whose profile has
+left Meka's config or a token it does not accept, the bridge keeps trying and tells the owner, at
+most once every fifteen minutes. From Meka 0.97 the inbox accepts messages for a session Meka
+cannot open and runs none of them, so the refused feed is the first sign of one.
 
 ## What Meka needs from you
 

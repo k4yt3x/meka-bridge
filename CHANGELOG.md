@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.5] - 2026-12-03
+
+### Changed
+
+- The owner hears that an outage is over once a turn on the bridge's messages finishes.
+
+### Fixed
+
+- With Meka 0.97, messages a turn takes back while the model thinks are no longer reported read.
+- With Meka 0.97, the owner is told when Meka refuses to open the session, not an hour later.
+- A turn's end that Meka hands over again after a restart is no longer logged twice.
+
 ## [0.25.4] - 2026-11-18
 
 ### Fixed
@@ -720,7 +732,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Operator commands: `doctor`, `status`, `queue`, `conversations`, `session`, and `cancel`.
 - `config init` writing a commented starter config, plus `config path` and `config validate`.
 
-[Unreleased]: https://github.com/k4yt3x/meka-bridge/compare/0.25.4...HEAD
+[Unreleased]: https://github.com/k4yt3x/meka-bridge/compare/0.25.5...HEAD
+[0.25.5]: https://github.com/k4yt3x/meka-bridge/compare/0.25.4...0.25.5
 [0.25.4]: https://github.com/k4yt3x/meka-bridge/compare/0.25.3...0.25.4
 [0.25.3]: https://github.com/k4yt3x/meka-bridge/compare/0.25.2...0.25.3
 [0.25.2]: https://github.com/k4yt3x/meka-bridge/compare/0.25.1...0.25.2

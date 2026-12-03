@@ -158,9 +158,15 @@ pub enum TurnEvent {
         error: serde_json::Value,
         /// As on [`TurnEvent::Finished`]: the fallback the turn ended on.
         profile: Option<String>,
+        /// Whether the turn took the message it was opened on back out of the conversation,
+        /// because nothing from the model had reached it. What the turn read is then not in the
+        /// conversation. False when Meka leaves it out, which it does for a turn that never began.
+        message_withdrawn: bool,
     },
     Cancelled {
         reason: String,
+        /// As on [`TurnEvent::Failed`].
+        message_withdrawn: bool,
     },
     /// An event name this build does not know about.
     Unknown {
@@ -231,6 +237,12 @@ pub fn parse(event_name: &str, data: &str) -> Result<Option<Parsed>, serde_json:
             .and_then(serde_json::Value::as_u64)
             .unwrap_or_default()
     };
+    let flag = |key: &str| -> bool {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
     let strings = |key: &str| -> Vec<String> {
         value
             .get(key)
@@ -263,10 +275,7 @@ pub fn parse(event_name: &str, data: &str) -> Result<Option<Parsed>, serde_json:
                 Some("background") => TurnSource::Background,
                 other => TurnSource::Unknown(other.unwrap_or_default().to_string()),
             },
-            resumed: value
-                .get("resumed")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
+            resumed: flag("resumed"),
         },
         "assistant_text.delta" => TurnEvent::AssistantText {
             text: string("text"),
@@ -285,10 +294,7 @@ pub fn parse(event_name: &str, data: &str) -> Result<Option<Parsed>, serde_json:
         },
         "tool_call.completed" => TurnEvent::ToolCallCompleted {
             id: string("id"),
-            is_error: value
-                .get("is_error")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
+            is_error: flag("is_error"),
         },
         "notice" => TurnEvent::Notice {
             level: string("level"),
@@ -305,10 +311,7 @@ pub fn parse(event_name: &str, data: &str) -> Result<Option<Parsed>, serde_json:
         "context.compaction_failed" => TurnEvent::CompactionFailed {
             trigger: string("trigger"),
             error: string("error"),
-            interrupted: value
-                .get("interrupted")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
+            interrupted: flag("interrupted"),
         },
         "approval.requested" | "permission_required" => TurnEvent::PermissionRequired {
             request_id: string("request_id"),
@@ -358,9 +361,11 @@ pub fn parse(event_name: &str, data: &str) -> Result<Option<Parsed>, serde_json:
                 .cloned()
                 .unwrap_or(serde_json::Value::Null),
             profile: optional_string("profile"),
+            message_withdrawn: flag("message_withdrawn"),
         },
         "turn.canceled" => TurnEvent::Cancelled {
             reason: string("reason"),
+            message_withdrawn: flag("message_withdrawn"),
         },
         other => TurnEvent::Unknown {
             event: other.to_string(),
@@ -797,8 +802,32 @@ mod tests {
         let parsed = event("turn.canceled", r#"{"reason":"sse_lag"}"#);
         assert_eq!(parsed, TurnEvent::Cancelled {
             reason: "sse_lag".to_string(),
+            message_withdrawn: false,
         });
         assert!(parsed.is_terminal());
+    }
+
+    /// What Meka 0.97 sends for a turn stopped while the model was still thinking, whose
+    /// `inbox.delivered` it has taken back.
+    #[test]
+    fn a_terminal_says_whether_its_turn_took_its_message_back() {
+        assert_eq!(
+            event(
+                "turn.canceled",
+                r#"{"reason":"server_shutdown","message_withdrawn":true,"position":10}"#,
+            ),
+            TurnEvent::Cancelled {
+                reason: "server_shutdown".to_string(),
+                message_withdrawn: true,
+            }
+        );
+        assert!(matches!(
+            event("turn.failed", r#"{"error":{},"message_withdrawn":true}"#),
+            TurnEvent::Failed {
+                message_withdrawn: true,
+                ..
+            }
+        ));
     }
 
     #[test]

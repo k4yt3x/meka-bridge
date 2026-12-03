@@ -117,7 +117,9 @@ pub struct TurnTally {
     pub unbroken: bool,
     /// This bridge's messages the model read in this turn, by queue sequence. Filled from
     /// `inbox.delivered`, not from the turn's opening: a turn opened on an item and failed before
-    /// the provider accepted the request never showed the model anything.
+    /// the provider accepted the request never showed the model anything. Emptied of what the turn
+    /// takes back out of the conversation, which from Meka 0.97 a turn stopped or failing before
+    /// anything from the model reached it does.
     pub read: Vec<i64>,
 }
 

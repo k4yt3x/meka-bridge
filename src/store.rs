@@ -2364,6 +2364,26 @@ impl Store {
         Ok(closed > 0)
     }
 
+    /// Undo [`Self::delivered`]: the model's reading of the hand-over did not stand, and Meka has
+    /// its item again, to deliver or give up on.
+    ///
+    /// From Meka 0.97 a turn stopped or failing before anything from the model reached the
+    /// conversation takes its prompt back out of it, items it had delivered included. `false` for
+    /// a hand-over not closed as read.
+    pub async fn reopen(&self, hand_over: i64) -> Result<bool> {
+        let reopened = self
+            .connection
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE inbound_queue SET state = 'posted', completed_at = NULL
+                     WHERE hand_over_id = ?1 AND state = 'done'",
+                    [hand_over],
+                )
+            })
+            .await?;
+        Ok(reopened > 0)
+    }
+
     /// Close a hand-over that will never reach the model, give back what its item had taken, and
     /// put its messages back among what the agent is owed.
     ///
