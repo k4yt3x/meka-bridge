@@ -49,13 +49,16 @@ pub enum TurnEvent {
     /// anything else. Assistant text is narration around a call rather than the reply itself, and
     /// by [`TurnEvent::ToolCallStarted`] the arguments are already finished. Carries no input,
     /// because none has streamed yet: which conversation a message is for is not known until
-    /// the call runs.
+    /// the call runs. Nor is the tool, for a call made through Meka's `tool_call`, which arrives
+    /// here under that name.
     ToolCallComposing {
         id: String,
         name: String,
     },
+    /// A tool call's arguments are written and it is about to run, or to be refused.
     ToolCallStarted {
         id: String,
+        /// The tool the call reaches: for one made through Meka's `tool_call`, the tool it names.
         name: String,
         display_summary: Option<String>,
     },
@@ -204,6 +207,11 @@ pub struct Parsed {
     pub event: TurnEvent,
 }
 
+/// Meka's built-in that calls another tool by name. From Meka 0.98, a profile whose
+/// `deferred_tools` is `indirect` has the agent call every tool that is not eager through it, and
+/// the feed shows the call the model made rather than the tool it reached.
+const CALL_TOOL_NAME: &str = "tool_call";
+
 /// Parse one SSE frame.
 ///
 /// Returns `Ok(None)` for frames that carry no turn event, such as the keep-alive comments and the
@@ -289,7 +297,13 @@ pub fn parse(event_name: &str, data: &str) -> Result<Option<Parsed>, serde_json:
         },
         "tool_call.executing" => TurnEvent::ToolCallStarted {
             id: string("id"),
-            name: string("name"),
+            name: match string("name") {
+                name if name == CALL_TOOL_NAME => value
+                    .pointer("/input/name")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or(name, str::to_string),
+                name => name,
+            },
             display_summary: optional_string("display_summary"),
         },
         "tool_call.completed" => TurnEvent::ToolCallCompleted {
@@ -466,6 +480,31 @@ mod tests {
                 id: "tu_1".to_string(),
                 name: "mcp__meka-bridge__message_send".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn a_call_made_through_tool_call_is_read_as_the_tool_it_names() {
+        let name = |data: &str| match event("tool_call.executing", data) {
+            TurnEvent::ToolCallStarted { name, .. } => name,
+            other => panic!("expected ToolCallStarted, got {other:?}"),
+        };
+        assert_eq!(
+            name(
+                r#"{"id":"tu_1","name":"tool_call","input":{"name":"mcp__meka-bridge__message_send",
+                    "arguments":{"conversation":"mock:1","text":"hi"}}}"#
+            ),
+            "mcp__meka-bridge__message_send"
+        );
+        // Another tool's own `name` argument is not the tool being called.
+        assert_eq!(
+            name(r#"{"id":"tu_1","name":"skill_read","input":{"name":"mcp__x__message_send"}}"#),
+            "skill_read"
+        );
+        // The model can leave the name out, which Meka refuses.
+        assert_eq!(
+            name(r#"{"id":"tu_1","name":"tool_call","input":{}}"#),
+            "tool_call"
         );
     }
 

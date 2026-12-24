@@ -7,9 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.6] - 2026-12-24
+
+### Changed
+
+- Replace the yanked `serde` 1.0.229 with 1.0.230.
+
 ### Fixed
 
-- Opening the database while another Meka Bridge process upgrades it no longer fails as locked.
+- A chat answered through Meka 0.98's `tool_call` gets no apology when the turn then fails.
+- An answer sent through Meka 0.98's `tool_call` is no longer logged as a turn that sent nothing.
+- A send that Meka refuses or the platform rejects no longer counts as an answer to the chat.
+
+### Security
+
+- RUSTSEC-2026-0650: a crafted request to an MCP endpoint with no token could crash the bridge.
 
 ## [0.25.5] - 2026-12-03
 
@@ -22,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With Meka 0.97, messages a turn takes back while the model thinks are no longer reported read.
 - With Meka 0.97, the owner is told when Meka refuses to open the session, not an hour later.
 - A turn's end that Meka hands over again after a restart is no longer logged twice.
+- Opening the database while another Meka Bridge process upgrades it no longer fails as locked.
 
 ## [0.25.4] - 2026-11-18
 
@@ -736,7 +749,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Operator commands: `doctor`, `status`, `queue`, `conversations`, `session`, and `cancel`.
 - `config init` writing a commented starter config, plus `config path` and `config validate`.
 
-[Unreleased]: https://github.com/k4yt3x/meka-bridge/compare/0.25.5...HEAD
+[Unreleased]: https://github.com/k4yt3x/meka-bridge/compare/0.25.6...HEAD
+[0.25.6]: https://github.com/k4yt3x/meka-bridge/compare/0.25.5...0.25.6
 [0.25.5]: https://github.com/k4yt3x/meka-bridge/compare/0.25.4...0.25.5
 [0.25.4]: https://github.com/k4yt3x/meka-bridge/compare/0.25.3...0.25.4
 [0.25.3]: https://github.com/k4yt3x/meka-bridge/compare/0.25.2...0.25.3

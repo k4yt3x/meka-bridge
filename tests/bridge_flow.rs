@@ -141,6 +141,12 @@ enum TurnScript {
     /// again: the work is done and a second run would repeat it with the agent unable to remember
     /// the first.
     FailAfterSending,
+    /// [`Self::FailAfterSending`], with the answer sent through Meka 0.98's `tool_call`, as on a
+    /// profile whose `deferred_tools` is `indirect`.
+    FailAfterSendingIndirectly,
+    /// The model reads the item, Meka refuses the one send it makes, as it does from 0.98 when the
+    /// tool is not loaded, and the turn then fails.
+    FailAfterRefusedSend,
     /// The model reads the item and the turn is then cancelled.
     CancelAfterReading,
     /// The turn is stopped while the model is still thinking, so Meka 0.97 takes its prompt back
@@ -944,8 +950,27 @@ async fn run_turn(recorder: Arc<MekaRecorder>) {
                 }),
             );
         }
-        TurnScript::FailAfterSending => {
-            feed.push("tool_call.executing", Some(&turn), sent("c1"));
+        TurnScript::FailAfterSending
+        | TurnScript::FailAfterSendingIndirectly
+        | TurnScript::FailAfterRefusedSend => {
+            let call = if script == TurnScript::FailAfterSendingIndirectly {
+                serde_json::json!({
+                    "id": "c1",
+                    "name": "tool_call",
+                    "input": { "name": send_tool, "arguments": {} },
+                    "display_summary": send_tool,
+                })
+            } else {
+                sent("c1")
+            };
+            feed.push("tool_call.executing", Some(&turn), call);
+            if script == TurnScript::FailAfterRefusedSend {
+                feed.push(
+                    "tool_call.completed",
+                    Some(&turn),
+                    serde_json::json!({ "id": "c1", "is_error": true }),
+                );
+            }
             feed.push(
                 "turn.failed",
                 Some(&turn),
@@ -3881,6 +3906,55 @@ async fn a_chat_the_agent_answered_is_not_apologised_to() {
         "the messages did reach the agent: {:?}",
         sent[0].1
     );
+}
+
+#[tokio::test]
+async fn a_chat_answered_through_tool_call_is_not_apologised_to() {
+    // The feed names the built-in the model called, not the send it reached. Read by that name, the
+    // answer goes uncounted and the chat hears an apology straight after it.
+    let harness =
+        Harness::start_script_with(TurnScript::FailAfterSendingIndirectly, Setup::with_owner())
+            .await;
+    harness
+        .sender
+        .send(message("hello", "1"))
+        .await
+        .expect("queued");
+
+    harness
+        .wait_for("the owner to be told", |harness| {
+            !owner_notices(harness).is_empty()
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let sent = harness.channel.sent();
+    assert!(
+        sent.iter()
+            .all(|(conversation, _)| conversation == "mock:99"),
+        "only the owner may hear about it: {sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_whose_only_answer_was_refused_is_told_the_turn_failed() {
+    // Nothing reached the chat, so counting the refused call as an answer would leave the person
+    // waiting on a turn that is over.
+    let harness = Harness::start_script(TurnScript::FailAfterRefusedSend).await;
+    harness
+        .sender
+        .send(message("hello", "1"))
+        .await
+        .expect("queued");
+
+    harness
+        .wait_for("the chat to be told", |harness| {
+            !harness.channel.sent().is_empty()
+        })
+        .await;
+    let sent = harness.channel.sent();
+    assert_eq!(sent[0].0, "mock:1");
+    assert!(sent[0].1.contains("may not have finished"), "{sent:?}");
 }
 
 #[tokio::test]

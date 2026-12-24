@@ -239,7 +239,7 @@ no longer count what a blocked chat recorded before the block.
 
 ## Eager loading
 
-Meka ships MCP tools **deferred** by default: the agent sees a summary of each and spends a round trip loading the schema before it can rely on one. For a bridge that is exactly backwards, because `message_send` is used on almost every turn.
+Meka ships MCP tools **deferred** by default: the agent sees a summary of each and spends a round trip loading the schema before it can rely on one; from Meka 0.98, calling one that is not loaded is refused. For a bridge that is exactly backwards, because `message_send` is used on almost every turn.
 
 ```toml
 eager_load_tools = ["message_send", "conversation_list"]
@@ -247,13 +247,17 @@ eager_load_tools = ["message_send", "conversation_list"]
 
 Leave the rest deferred; they are used rarely enough that keeping the tools array lean is worth the occasional round trip. `history_read` is the one worth reconsidering if the agent lives in busy groups, since a muted conversation waking on a mention often needs it immediately.
 
-A load lasts the rest of the session, so a deferred tool costs its round trip once rather than on every turn. The exception is a profile whose `deferred_tools` is `native`, the default on the official Anthropic and OpenAI endpoints and on both subscriptions: there a compaction forgets every load, and the next turn that needs the tool pays again.
+A load lasts the rest of the session, so a deferred tool costs its round trip once rather than on every turn. The exception is a profile whose `deferred_tools` is `native` or, from Meka 0.98, `indirect`: there a compaction forgets the loads it summarizes, and the next turn that needs the tool pays again. `native` is the default on `claude-subscription` and `chatgpt-subscription`, and on `anthropic-messages`, `openai-responses` and `gemini-interactions` at their official endpoints. `indirect` is never a default.
+
+**Keep `message_send` eager on an `indirect` profile.** The agent calls every deferred tool there through Meka's built-in `tool_call`, and Meka does not say which tool such a call is for until its arguments are written. A message sent that way arrives as any other, but no typing indicator is shown while it is written.
 
 An eager tool buys more than that round trip. A deferred tool appears in the agent's `[Tool discovery]` index as a name and a one-line summary, and the whole index is capped at 8 KB across every MCP server at once. Past the cap the whole section drops a tier: every tool keeps its name and loses its summary, on every server, not just the one that overran. Nothing becomes unreachable and `tool_search` still finds a tool by keyword, but the summaries are what tell the agent when to reach for `backlog_check` rather than `history_read`, and they stop arriving.
 
 Measured against Meka 0.61's own renderer, this bridge's 26 tools render to 5.1 KB, and 7.0 KB alongside Meka's built-in MCP-resource tools. That is inside the cap with roughly four more described tools of headroom; 0.15.1's 23 longer-winded tools took 6.0 KB and left room for one. **Attaching a second server of any real size will still drop the tier**, so if its summaries matter, put this bridge's most-used tools in `eager_load_tools`: an eager tool is not in the index at all, so it keeps its full schema whatever else is attached, and it stops consuming the shared budget.
 
 A server entry also takes `deferral`, and `[mcp].deferral` sets it for every server: `eager` ships every tool of the server from the first request, and `hidden` drops every tool its `eager_load_tools` does not name. Either takes a server out of the index, so a second server set that way no longer costs this bridge its summaries. **Do not let this bridge inherit `hidden`**: it would leave the agent `message_send` and `conversation_list` and nothing to read history, download an attachment or mute a chat with. If the install-wide setting is `hidden`, give this entry `deferral = "deferred"`.
+
+From Meka 0.98, a `[tools]` table that withholds the tool that loads deferred ones has the same effect as `hidden`. If you set `allowed_tools`, name both `tool_load` and `tool_search` in it, and put neither in `disabled_tools`; which of the two loads a tool depends on the profile. A tool withheld either way is also refused in a gate the agent sets with `schedule_create`, so the [`backlog_check` gate](./group-attention.md#gate-a-schedule) needs it reachable too.
 
 A test (`the_tool_index_stays_inside_this_bridges_share`) holds the bridge's own entries under 6 KB by reproducing Meka's packing rule, so a tool added later trips the suite rather than the deployment.
 

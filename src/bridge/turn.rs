@@ -20,7 +20,7 @@
 //! indicator drawn for as long as the backlog takes to drain.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -97,8 +97,15 @@ pub const MAX_TRACKED_TURNS: usize = 1024;
 /// delivered message is offered again: the model came back with nothing at all.
 #[derive(Debug, Default)]
 pub struct TurnTally {
-    /// Times the agent called a send tool during the turn.
+    /// Times the agent called a send tool during the turn, less the calls that ended in an error.
+    ///
+    /// Counted as a call starts, so a turn that dies with one under way counts as having answered:
+    /// the message may have landed, and an apology on top of it would contradict it.
     pub sends: usize,
+    /// The send calls under way, by call id, so one that ends in an error comes back off `sends`.
+    /// Meka refuses a call by completing it as an error, one of a tool the agent has not loaded
+    /// included, and a chat nobody wrote to has not been answered.
+    sending: HashSet<String>,
     /// Total tool calls, including sends.
     pub tool_calls: usize,
     /// Characters of assistant text produced. Not relayed anywhere; useful for spotting a turn
@@ -144,10 +151,17 @@ impl TurnTally {
                     self.text_preview.push_str(text);
                 }
             }
-            TurnEvent::ToolCallStarted { name, .. } => {
+            TurnEvent::ToolCallStarted { id, name, .. } => {
                 self.tool_calls += 1;
                 if name.ends_with(SEND_TOOL_SUFFIX) {
                     self.sends += 1;
+                    self.sending.insert(id.clone());
+                }
+            }
+            TurnEvent::ToolCallCompleted { id, is_error } => {
+                let was_send = self.sending.remove(id);
+                if was_send && *is_error {
+                    self.sends = self.sends.saturating_sub(1);
                 }
             }
             _ => {}
@@ -916,6 +930,30 @@ mod tests {
         assert!(tally(0, 0, "hello").is_silent());
         assert!(tally(0, 3, "hello").is_silent());
         assert!(!tally(1, 1, "hello").is_silent());
+    }
+
+    #[test]
+    fn a_send_that_ends_in_an_error_is_not_an_answer() {
+        let completed = |id: &str, is_error| TurnEvent::ToolCallCompleted {
+            id: id.to_string(),
+            is_error,
+        };
+        let mut refused = tally(1, 1, "");
+        refused.note(&completed("c1", true));
+        assert!(refused.is_silent());
+        // The call was still made, so the turn is not an empty one to offer again.
+        assert_eq!(refused.tool_calls, 1);
+        assert!(!refused.produced_nothing("end_turn"));
+
+        // Loaded and called again, under the id an endpoint may reuse.
+        refused.note(&executing("mcp__meka-bridge__message_send"));
+        refused.note(&completed("c1", false));
+        assert_eq!(refused.sends, 1);
+
+        // Another tool failing takes nothing off, a send already accounted for included.
+        refused.note(&executing("read_file"));
+        refused.note(&completed("c1", true));
+        assert_eq!(refused.sends, 1);
     }
 
     #[test]
