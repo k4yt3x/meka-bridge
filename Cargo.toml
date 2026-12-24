@@ -16,7 +16,6 @@ name = "meka-bridge"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
@@ -47,7 +46,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 twilight-gateway = { version = "0.17", default-features = false, features = ["rustls-platform-verifier", "zstd"] }
 twilight-http = { version = "0.17", default-features = false, features = ["decompression", "rustls-platform-verifier"] }
-twilight-mention = "0.17"
 twilight-model = "0.17"
 twilight-util = { version = "0.17", features = ["permission-calculator", "snowflake"] }
 twilight-validate = "0.17"
